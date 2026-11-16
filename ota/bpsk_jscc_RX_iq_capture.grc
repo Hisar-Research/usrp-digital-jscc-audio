@@ -430,7 +430,7 @@ blocks:
     constellation: bpsk
     damping: '1.0'
     loop_bw: '0.045'
-    max_dev: '1.5'
+    max_dev: '0.00015'
     maxoutbuf: '0'
     minoutbuf: '0'
     nfilters: '128'
@@ -660,7 +660,7 @@ blocks:
     bus_sink: false
     bus_source: false
     bus_structure: null
-    coordinate: [24, 300.0]
+    coordinate: [16, 264.0]
     rotation: 0
     state: enabled
 - name: network_socket_pdu_0_0

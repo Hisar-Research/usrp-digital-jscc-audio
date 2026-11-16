@@ -124,7 +124,7 @@ parser.add_argument(
     default=50.0,
     help=(
         "Symmetric clipping magnitude for the hardware-estimated LLRs given to "
-        "the VOGEO and Golay + SBSD decoders. Default: 50"
+        "all four decoders. Default: 50"
     ),
 )
 parser.add_argument(
@@ -432,16 +432,14 @@ def ldpc_decode_soft(soft_physical):
     """
     Soft normalized-min-sum LDPC decoder.
 
-    Input convention from this flowgraph:
-        negative metric -> bit 0
-        positive metric -> bit 1
+    Input: LLRs from the common front end (positive -> bit 1).
 
     Internally we use the conventional LLR sign:
         positive -> bit 0
         negative -> bit 1
 
-    Therefore channel_llr = -soft_metric.  The decoder never hard-slices
-    the channel observations before iterative decoding.
+    Therefore channel_llr = -input.  The decoder never hard-slices the
+    channel observations before iterative decoding.
     """
     soft = np.asarray(soft_physical, dtype=np.float32).reshape(-1)
 
@@ -452,8 +450,8 @@ def ldpc_decode_soft(soft_physical):
     if not np.all(np.isfinite(soft)):
         raise ValueError("NaN/Inf in LDPC soft metrics")
 
-    # Positive conventional LLR means bit 0.  Absolute scale is not critical
-    # for normalized min-sum; relative magnitude preserves reliability.
+    # Positive conventional LLR means bit 0. The known-zero padding LLR equals
+    # the front end's clip.
     channel_llr = -soft.astype(np.float64, copy=True)
 
     # Six padding bits are known zeros at both TX and RX.
@@ -1014,7 +1012,7 @@ def decode_plain_hard(
             f"{PLAIN_PHYSICAL_BITS}"
         )
 
-    # Hard slice and discard 4 byte-padding bits.
+    # Sign of the common-front-end LLRs; discard 4 byte-padding bits.
     bits = hard_slice(
         soft_physical[
             :PLAIN_INFO_BITS
@@ -1062,7 +1060,7 @@ def decode_plain_hard(
 # ============================================================
 
 def decode_golay_sbsd(
-    soft_physical,
+    llr_physical,
     valid_samples,
     audio_id,
     chunk_id,
@@ -1070,10 +1068,8 @@ def decode_golay_sbsd(
     """
     Golay + SBSD, as in the simulation (--blk_parity 10 0 0).
 
-    SBSD weighs the channel against a Markov index prior, so it needs
-    calibrated LLRs. They come from the same blind two-Gaussian EM estimator
-    and clip as the proposed method, fitted on this segment's 3000 payload
-    metrics; the 8 fill bits are ignored.
+    llr_physical: this segment's LLRs from the common front end
+    (estimate_llr_from_hardware); the 8 fill bits are ignored.
 
     The forward filter carries its state from chunk to chunk within one
     utterance. It restarts from the unigram prior at a new utterance or after
@@ -1082,9 +1078,9 @@ def decode_golay_sbsd(
     global golay_audio_id
     global golay_expected_chunk
 
-    if soft_physical.size != GOLAY_PHYSICAL_BITS:
+    if llr_physical.size != GOLAY_PHYSICAL_BITS:
         raise ValueError(
-            f"Golay physical={soft_physical.size}, "
+            f"Golay physical={llr_physical.size}, "
             f"expected {GOLAY_PHYSICAL_BITS}"
         )
 
@@ -1101,18 +1097,10 @@ def decode_golay_sbsd(
         )
         golay.reset()
 
-    raw_metric = (
-        soft_physical[:GOLAY_USEFUL_BITS]
+    llr = (
+        llr_physical[:GOLAY_USEFUL_BITS]
         .astype(np.float32, copy=True)
         .reshape(FRAMES_PER_CHUNK, GOLAY_BITS_PER_FRAME)
-    )
-
-    llr, llr_stats = estimate_vogeo_llr_from_hardware(raw_metric)
-
-    print(
-        "  GOLAY SOFT EM | "
-        f"sep/sigma={llr_stats['separation_over_sigma']:.3g} | "
-        f"LLR|x|50={llr_stats['median_abs_llr']:.4g}"
     )
 
     codes = golay.decode(llr)
@@ -1128,179 +1116,126 @@ def decode_golay_sbsd(
 
 
 # ============================================================
-# SOFT VOGEO DECODER
+# COMMON LLR FRONT END (all four schemes)
 # ============================================================
 
-def estimate_vogeo_llr_from_hardware(raw_metric):
+LLR_WINDOW_BITS = 250   # trailing window of the fit, in bits
+LLR_FRAME_BITS = 40     # one EnCodec frame of the 40-bit/frame schemes
+
+
+def segment_sizes(chunk_id):
+    """Segment lengths of a super-packet, in transmission order."""
+    return [SEGMENT_PHYSICAL_BITS[m] for m in ORDERS[chunk_id % len(ORDERS)]]
+
+
+def _frame_ends(seg_sizes, total):
+    """End index of each block of bits that shares one fit: every 40-bit
+    frame of every segment (segments in transmission order), and each
+    segment end. Without segment sizes: 40-bit blocks from the packet start."""
+    ends, start = [], 0
+    for n in (seg_sizes or [total]):
+        ends += list(range(start + LLR_FRAME_BITS, start + n, LLR_FRAME_BITS)) + [start + n]
+        start += n
+    if start != total:
+        raise ValueError(f"segment sizes add up to {start}, packet has {total}")
+    return ends
+
+
+def _fit_symmetric_gaussians(values):
+    """Symmetric, equal-variance, equal-prior two-Gaussian EM fit of one
+    window of BPSK metrics: m | b=0 ~ N(-mu, sigma^2), m | b=1 ~ N(+mu, sigma^2).
+
+    The DBPSK metric is symmetric about zero, so the clouds are fitted as a
+    +/- pair: an estimated offset between them would only add noise to the
+    decision threshold. Equal priors are deliberate: the model estimates the
+    channel, not the source probability of zeros and ones. Returns (mu, sigma2).
     """
-    Blind payload-only LLR calibration for the UHD BPSK soft metrics.
+    # Ignore only extreme outliers while fitting; the LLR is still evaluated
+    # for every sample.
+    fit = values
+    if values.size >= 100:
+        lo, hi = np.percentile(values, [0.5, 99.5])
+        trimmed = values[(values >= lo) & (values <= hi)]
+        if trimmed.size >= max(100, values.size // 2):
+            fit = trimmed
 
-    No preamble information and no TX-gain-to-SNR conversion are used.
+    power = float(np.mean(fit ** 2))
+    mu = max(float(np.mean(np.abs(fit))), 1e-12)
+    sigma2 = max(power - mu * mu, 1e-6 * mu * mu)
+    for _ in range(30):
+        old_mu, old_sigma2 = mu, sigma2
+        # E[b | m] for b = +/-1 under the current fit.
+        b_hat = np.tanh(np.clip(mu * fit / sigma2, -50.0, 50.0))
+        mu = max(float(np.mean(b_hat * fit)), 1e-12)
+        sigma2 = max(power - mu * mu, 1e-6 * mu * mu)
+        if abs(mu - old_mu) < 1e-8 * mu and abs(sigma2 - old_sigma2) < 1e-8 * sigma2:
+            break
+    return mu, sigma2
 
-    We fit the received payload metric with a two-component Gaussian mixture
-    having a shared variance:
 
-        m | b=0 ~ N(mu0, sigma^2)
-        m | b=1 ~ N(mu1, sigma^2),   mu0 < mu1
+def estimate_llr_from_hardware(raw_metric, seg_sizes=None):
+    """
+    Blind bit LLRs from the GNU Radio soft metrics, shared by all schemes.
 
-    The two clouds are fitted by EM directly from the 3000 received VOGEO
-    payload metrics.  We intentionally use equal bit priors (0.5 / 0.5), so
-    source-bit imbalance does not become artificial channel reliability.
+    Frame-causal: the bits of each frame get their LLRs from a fit
+    (_fit_symmetric_gaussians) on the LLR_WINDOW_BITS metrics that end at the
+    frame's last bit, within the current packet. No later bits are used, so a
+    frame can be decoded as soon as its last bit has arrived, and a change of
+    the receive level only affects the frames around it. No preamble
+    information and no TX-gain-to-SNR conversion are used. Per frame
 
-    After fitting, the soft decoder input is the Gaussian likelihood-ratio:
+        L(m) = 2 * mu * m / sigma^2,
 
-        L(m) = ((m-mu0)^2 - (m-mu1)^2) / (2*sigma^2)
+    clipped to +/- VOGEO_LLR_CLIP. Positive LLR means bit 1, and the sign of
+    the LLR is the sign of the metric.
 
-    Positive LLR means bit 1; negative LLR means bit 0.
-
-    This is gain/offset adaptive and, unlike the old |m|-MAD estimator, it
-    explicitly estimates the two received BPSK clouds.  At a clean/high-gain
-    packet the fitted variance becomes small and the LLR naturally approaches
-    the +/- VOGEO_LLR_CLIP condition that worked in the zero-error test.  At a
-    noisy/low-gain packet the clouds overlap more and the LLR magnitude falls.
+    seg_sizes: segment lengths in transmission order (segment_sizes()), so
+    frames align with each segment; None uses 40-bit blocks from the start.
     """
     x = np.asarray(raw_metric, dtype=np.float32)
     flat = x.reshape(-1).astype(np.float64)
 
     if flat.size == 0:
-        raise ValueError("Empty VOGEO soft-metric array")
+        raise ValueError("Empty soft-metric array")
     if not np.all(np.isfinite(flat)):
-        raise ValueError("NaN/Inf in VOGEO soft metrics")
+        raise ValueError("NaN/Inf in soft metrics")
 
-    # ---------------- robust fitting copy ----------------
-    # Ignore only extreme outliers while estimating the two clouds.  The final
-    # LLR is still evaluated for every original payload sample.
-    if flat.size >= 100:
-        lo, hi = np.percentile(flat, [0.5, 99.5])
-        fit = flat[(flat >= lo) & (flat <= hi)]
-        if fit.size < max(100, flat.size // 2):
-            fit = flat
-    else:
-        fit = flat
+    llr_flat = np.empty_like(flat)
+    fits, near = [], []
+    prev = 0
+    for end in _frame_ends(seg_sizes, flat.size):
+        mu, sigma2 = _fit_symmetric_gaussians(flat[max(0, end - LLR_WINDOW_BITS):end])
+        w = flat[prev:end]
+        llr_flat[prev:end] = 2.0 * mu * w / sigma2
+        fits.append((mu, math.sqrt(sigma2)))
+        near.append(np.abs(w) < 0.25 * mu)
+        prev = end
 
-    # Robust initialization from the negative/positive halves when both exist.
-    neg = fit[fit < 0.0]
-    pos = fit[fit >= 0.0]
-
-    if neg.size >= 10 and pos.size >= 10:
-        mu0 = float(np.median(neg))
-        mu1 = float(np.median(pos))
-    else:
-        q25, q75 = np.percentile(fit, [25.0, 75.0])
-        mu0 = float(q25)
-        mu1 = float(q75)
-
-    if mu0 > mu1:
-        mu0, mu1 = mu1, mu0
-
-    # If initialization collapses, create a symmetric pair around the median.
-    sep = mu1 - mu0
-    if (not np.isfinite(sep)) or sep <= 1e-9:
-        center = float(np.median(fit))
-        amp = float(np.median(np.abs(fit - center)))
-        amp = max(amp, 1e-3)
-        mu0 = center - amp
-        mu1 = center + amp
-
-    # Initial shared variance from distance to the closest initial cloud.
-    d0 = (fit - mu0) ** 2
-    d1 = (fit - mu1) ** 2
-    nearest_resid = np.where(d0 <= d1, fit - mu0, fit - mu1)
-    sigma2 = float(np.mean(nearest_resid ** 2))
-
-    overall_var = float(np.var(fit))
-    sep = max(mu1 - mu0, 1e-6)
-    variance_floor = max((1e-4 * sep) ** 2, 1e-10)
-    if (not np.isfinite(sigma2)) or sigma2 <= variance_floor:
-        sigma2 = max(0.05 * overall_var, variance_floor)
-    sigma2 = max(sigma2, variance_floor)
-
-    # ---------------- equal-prior two-Gaussian EM ----------------
-    # Fixed equal priors are deliberate: the model estimates the channel, not
-    # the source probability of zeros and ones.
-    for _ in range(30):
-        old_mu0, old_mu1, old_sigma2 = mu0, mu1, sigma2
-
-        logp0 = -0.5 * ((fit - mu0) ** 2) / sigma2
-        logp1 = -0.5 * ((fit - mu1) ** 2) / sigma2
-
-        # Stable two-class softmax responsibilities.
-        mx = np.maximum(logp0, logp1)
-        p0 = np.exp(logp0 - mx)
-        p1 = np.exp(logp1 - mx)
-        den = p0 + p1
-        r0 = p0 / np.maximum(den, 1e-300)
-        r1 = p1 / np.maximum(den, 1e-300)
-
-        n0 = float(np.sum(r0))
-        n1 = float(np.sum(r1))
-        if n0 < 1.0 or n1 < 1.0:
-            break
-
-        mu0 = float(np.sum(r0 * fit) / n0)
-        mu1 = float(np.sum(r1 * fit) / n1)
-        if mu0 > mu1:
-            mu0, mu1 = mu1, mu0
-            r0, r1 = r1, r0
-            n0, n1 = n1, n0
-
-        sigma2 = float(
-            (
-                np.sum(r0 * (fit - mu0) ** 2)
-                + np.sum(r1 * (fit - mu1) ** 2)
-            )
-            / max(n0 + n1, 1.0)
-        )
-
-        sep = max(mu1 - mu0, 1e-6)
-        variance_floor = max((1e-4 * sep) ** 2, 1e-10)
-        sigma2 = max(sigma2, variance_floor)
-
-        delta = max(
-            abs(mu0 - old_mu0),
-            abs(mu1 - old_mu1),
-            abs(sigma2 - old_sigma2),
-        )
-        if delta < 1e-8:
-            break
-
-    sigma = math.sqrt(sigma2)
-    separation = mu1 - mu0
-
-    # Exact equal-variance Gaussian LLR for the fitted two BPSK clouds.
-    llr_flat = (
-        (flat - mu0) ** 2 - (flat - mu1) ** 2
-    ) / (2.0 * sigma2)
-
-    llr_flat = np.clip(
-        llr_flat,
-        -VOGEO_LLR_CLIP,
-        VOGEO_LLR_CLIP,
-    )
+    llr_flat = np.clip(llr_flat, -VOGEO_LLR_CLIP, VOGEO_LLR_CLIP)
     llr = llr_flat.reshape(x.shape).astype(np.float32)
 
-    # Diagnostics only.  These are NOT BER measurements.
-    midpoint = 0.5 * (mu0 + mu1)
-    scale = max(0.5 * abs(separation), 1e-9)
-    near_boundary_fraction = float(
-        np.mean(np.abs(flat - midpoint) < 0.25 * scale)
-    )
-
+    # Diagnostics only (medians over the windows). These are NOT BER measurements.
+    f = np.asarray(fits)
     stats = {
-        "mu0": float(mu0),
-        "mu1": float(mu1),
-        "sigma_metric": float(sigma),
-        "separation": float(separation),
-        "separation_over_sigma": float(separation / max(sigma, 1e-12)),
+        "mu0": float(-np.median(f[:, 0])),
+        "mu1": float(np.median(f[:, 0])),
+        "sigma_metric": float(np.median(f[:, 1])),
+        "separation": float(2.0 * np.median(f[:, 0])),
+        "separation_over_sigma": float(np.median(2.0 * f[:, 0] / np.maximum(f[:, 1], 1e-12))),
         "median_abs_raw": float(np.median(np.abs(flat))),
         "median_abs_llr": float(np.median(np.abs(llr_flat))),
         "mean_abs_llr": float(np.mean(np.abs(llr_flat))),
-        "near_boundary_fraction": near_boundary_fraction,
+        "near_boundary_fraction": float(np.mean(np.concatenate(near))),
     }
     return llr, stats
 
+
+# ============================================================
+# SOFT VOGEO DECODER
+# ============================================================
+
 def decode_vogeo_soft(
-    soft_physical,
+    llr_physical,
     valid_samples,
     audio_id,
     chunk_id,
@@ -1312,16 +1247,16 @@ def decode_vogeo_soft(
         gamma = 10**(TX_GAIN_DB/10)
     because USRP TX gain is not the received Es/N0.
 
-    Instead, packet-wise reliability is estimated blindly from the received
-    payload metrics with a two-Gaussian EM model and converted to an LLR for
-    the learned VOGEO decoder.  No preamble information is used.
+    llr_physical: this segment's LLRs from the common front end
+    (estimate_llr_from_hardware), estimated blindly from the received soft
+    metrics. No preamble information is used.
     """
     global vogeo_audio_id
     global vogeo_expected_chunk
 
-    if soft_physical.size != VOGEO_PHYSICAL_BITS:
+    if llr_physical.size != VOGEO_PHYSICAL_BITS:
         raise ValueError(
-            f"VOGEO physical={soft_physical.size}, "
+            f"VOGEO physical={llr_physical.size}, "
             f"expected {VOGEO_PHYSICAL_BITS}"
         )
 
@@ -1338,24 +1273,10 @@ def decode_vogeo_soft(
         )
         vogeo.reset()
 
-    raw_metric = (
-        soft_physical[:VOGEO_USEFUL_BITS]
+    llr = (
+        llr_physical[:VOGEO_USEFUL_BITS]
         .astype(np.float32, copy=True)
         .reshape(FRAMES_PER_CHUNK, VOGEO_BITS_PER_FRAME)
-    )
-
-    llr, llr_stats = estimate_vogeo_llr_from_hardware(raw_metric)
-
-    print(
-        "  VOGEO SOFT EM | "
-        f"TX gain={TX_GAIN_DB:+.2f} dB | "
-        f"metric|x|50={llr_stats['median_abs_raw']:.4g} | "
-        f"mu0={llr_stats['mu0']:.4g} | "
-        f"mu1={llr_stats['mu1']:.4g} | "
-        f"sigma={llr_stats['sigma_metric']:.4g} | "
-        f"sep/sigma={llr_stats['separation_over_sigma']:.3g} | "
-        f"LLR|x|50={llr_stats['median_abs_llr']:.4g} | "
-        f"near_boundary={100.0 * llr_stats['near_boundary_fraction']:.1f}%"
     )
 
     corrected_codes = vogeo.decode(llr)
@@ -1894,6 +1815,23 @@ def process_super_packet(
         f"{'->'.join(order)}"
     )
 
+    # One soft demodulator for all schemes: LLRs for the whole packet, split
+    # into the four segments exactly like the soft metrics.
+    llr_all, llr_stats = estimate_llr_from_hardware(
+        np.concatenate([parts[method] for method in order]),
+        [parts[method].size for method in order],
+    )
+    pos = 0
+    for method in order:
+        n = parts[method].size
+        parts[method] = llr_all[pos:pos + n]
+        pos += n
+    print(
+        f"  LLR | causal blind EM, {LLR_WINDOW_BITS}-bit window | "
+        f"sep/sigma={llr_stats['separation_over_sigma']:.3g} | "
+        f"LLR|x|50={llr_stats['median_abs_llr']:.4g}"
+    )
+
     # ---------------- PLAIN (hard symbol decisions) ----------------
     try:
         audio = decode_plain_hard(
@@ -1939,7 +1877,7 @@ def process_super_packet(
             f"  GOLAY+SBSD OK | "
             f"{GOLAY_PHYSICAL_BITS} RX metrics "
             f"-> {GOLAY_USEFUL_BITS} soft metrics "
-            f"-> blind EM LLR -> SBSD"
+            f"-> LLRs -> SBSD"
         )
 
     except Exception as exc:
@@ -1998,7 +1936,7 @@ def process_super_packet(
             f"  VOGEO SOFT OK | "
             f"{VOGEO_PHYSICAL_BITS} RX metrics "
             f"-> {VOGEO_USEFUL_BITS} soft metrics "
-            f"-> blind EM LLR -> soft learned decoder"
+            f"-> LLRs -> soft learned decoder"
         )
 
     except Exception as exc:
@@ -2090,18 +2028,18 @@ print("Header packet type      =", TYPE_SUPER_SOFT)
 print("USRP TX gain             =", TX_GAIN_DB, "dB")
 print()
 print("CSV method labels       = proposed, golay, ldpc, 3")
-print("Plain 3 kbps            = hard BPSK slice, 3000 bits, frame-major")
-print("Golay + SBSD 2.25       = EM LLR + Golay(20,10) + SBSD, 3000 bits + 8 fill")
-print("LDPC 2.25 + rate-3/4    = SOFT normalized min-sum, 3008 physical bits")
-print("Proposed                = SOFT VOGEO blind two-Gaussian EM LLR decoder, 3000 bits")
+print("Plain 3 kbps            = sign of the LLRs, 3000 bits, frame-major")
+print("Golay + SBSD 2.25       = Golay(20,10) + SBSD on the LLRs, 3000 bits + 8 fill")
+print("LDPC 2.25 + rate-3/4    = normalized min-sum on the LLRs, 3008 physical bits")
+print("Proposed                = learned soft decoder on the LLRs, 3000 bits")
 print()
 print("SUPER packet            =", SUPER_PACKET_BYTES, "B /", SUPER_PACKET_BITS, "bits")
 print("Expected GNU Radio UDP  =", SOFT_SUPER_PACKET_BYTES, "bytes")
 print("PESQ CSV                =", PESQ_CSV)
 print("ESTOI CSV               =", ESTOI_CSV)
 print("Received audio folder   =", SAVE_DIR)
-print("VOGEO/Golay EM LLR clip  =", VOGEO_LLR_CLIP)
-print("Offline LLR capture      = full-packet two-Gaussian EM, float32; positive=bit1")
+print("LLR clip (all decoders)  =", VOGEO_LLR_CLIP)
+print("LLR front end            = causal symmetric two-Gaussian EM,", LLR_WINDOW_BITS, "-bit window, all schemes; positive=bit1")
 print("============================================================")
 
 
@@ -2186,7 +2124,8 @@ def _capture_complete(det_id):
     try:
         if raw_soft.size != RECORDING_SAMPLES:
             raise ValueError(f"Soft samples={raw_soft.size}, expected {RECORDING_SAMPLES}")
-        llr_array, llr_stats = estimate_vogeo_llr_from_hardware(raw_soft)
+        llr_array, llr_stats = estimate_llr_from_hardware(
+            raw_soft, None if hdr is None else segment_sizes(hdr["chunk_id"]))
         if llr_array.size != RECORDING_SAMPLES or not np.all(np.isfinite(llr_array)):
             raise ValueError("LLR length or values invalid")
     except Exception as exc:
@@ -2215,7 +2154,7 @@ def _capture_complete(det_id):
         soft_entry["when"],
         association,
         llr_status,
-        "two_gaussian_EM_equal_variance_full_packet",
+        f"symmetric_two_gaussian_EM_causal_{LLR_WINDOW_BITS}bit_window",
         VOGEO_LLR_CLIP,
         "positive=bit1;negative=bit0",
         "" if llr_stats is None else llr_stats["median_abs_llr"],

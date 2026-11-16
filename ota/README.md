@@ -77,6 +77,7 @@ One difference remains, for every method: the OTA chain encodes each 1-second ch
 | [`rx_four_methods_soft_ldpc_iq_llr_capture.py`](rx_four_methods_soft_ldpc_iq_llr_capture.py) | Decode all four methods; record detected-packet complex symbols, original soft metrics and estimated LLRs; reconstruct WAV and calculate PESQ/ESTOI |
 | [`golay_sbsd.py`](golay_sbsd.py) | Golay + SBSD (M3.1) encoder and streaming decoder, shared by TX and RX; run it to check it against the simulation |
 | [`bpsk_jscc_RX_iq_capture.grc`](bpsk_jscc_RX_iq_capture.grc) | GNU Radio transmit/receive flowgraph, synchronization, soft output and IQ-fragment output |
+| [`archive_outputs.sh`](archive_outputs.sh) | Move the outputs of earlier runs out of `ota/` before a new sweep |
 | [`calculate_sisdr.py`](calculate_sisdr.py) | SI-SDR of every received WAV against the original, after a sweep |
 | [`graphs.py`](graphs.py) | Plot PESQ/ESTOI/SI-SDR against TX gain, with the gain=89 run as ceilings |
 | [`figures/`](figures/) | Results of the final measurements (PNG) |
@@ -127,7 +128,7 @@ python3 rx_four_methods_soft_ldpc_iq_llr_capture.py \
     --tx-gain 8 --vogeo-llr-clip 50
 ```
 
-Here `8` is an **example gain label**, which must match the actual **USRP TX gain** selected in the flowgraph; it is not an assumed channel SNR. The default LLR clip is ±50, and it applies to both the proposed and the Golay + SBSD decoders.
+Here `8` is an **example gain label**, which must match the actual **USRP TX gain** selected in the flowgraph; it is not an assumed channel SNR. The default LLR clip is ±50, and it applies to the LLRs of all four methods.
 
 **Terminal 2 — start the GNU Radio flowgraph:**
 
@@ -137,7 +138,7 @@ Open `bpsk_jscc_RX_iq_capture.grc`, verify B210 device addresses, RF settings, p
 
 ```bash
 cd ota
-python3 tx_four_methods_with_ldpc_iq_capture.py --num-audio 50
+python3 tx_four_methods_with_ldpc_iq_capture.py --num-audio 100
 ```
 
 The TX script sends the first `--num-audio` clips of `../sim/test_data/` (default 100; `--audio-dir` for other speech). It has no `--tx-gain` argument; set the hardware transmit gain in GNU Radio. The current timing constants in the transmitter are **1 second between chunks** and **3 seconds between audio files**. They are source-code constants, not command-line flags.
@@ -146,7 +147,7 @@ The receiver should be running before transmitting so that both the direct metad
 
 ### TX-gain sweep
 
-The final measurements used TX gains of **2, 4, 6, 8, 10, 12 and 14 dB**, plus a reference run at **89 dB** (the maximum B210 gain) for the ceiling lines, with 50 utterances per gain. Repeat the three steps above once per gain. Start from an `ota/` without earlier results, because the receiver appends to its CSVs. When the transmitter exits, wait a few seconds before stopping the receiver, so it writes the last utterance. Then score and plot (§9):
+The final measurements used TX gains of **1 to 15 dB in 1-dB steps**, plus a reference run at **89 dB** (near the B210 maximum of 89.75 dB) for the ceiling lines, with 100 utterances per gain. The RX AGC was off and the RX gain fixed: **70 dB**, and **20 dB** for the 89-dB run, which would otherwise clip the ADC. In the flowgraph, set the USRP Source's AGC to *Disabled*; the *RX Gain* slider then sets the gain. Repeat the three steps above once per gain. The receiver appends to its CSVs, so before a new sweep run `./archive_outputs.sh`: it moves the audio, captures and CSVs of earlier runs to `ota_runs/<date_time>/` at the repository root. When the transmitter exits, wait a few seconds before stopping the receiver, so it writes the last utterance. Then score and plot (§9):
 
 ```bash
 python3 calculate_sisdr.py
@@ -164,11 +165,11 @@ chunk 2: ldpc  -> vogeo -> plain -> golay
 chunk 3: vogeo -> plain -> golay -> ldpc
 ```
 
-The receiver reconstructs the order from the associated metadata, not from an extra RF tag. The total payload is **12,016 RF data bits**; GNU Radio preamble and framing are additional.
+The receiver reconstructs the order from the associated metadata, not from an extra RF tag. The total payload is **12,016 RF data bits**; GNU Radio preamble and framing are additional. The transmitter appends 16 padding bytes, because the radio cuts the last symbols of each burst; the receiver uses only the first 12,016 bits.
 
 | Connection | UDP destination | Message |
 |---|---|---|
-| Python TX → GNU Radio | `127.0.0.1:5000` | 1,502-byte super-packet |
+| Python TX → GNU Radio | `127.0.0.1:5000` | 1,502-byte super-packet + 16 padding bytes |
 | Python TX → Python RX | `127.0.0.1:5002` | 13-byte direct bookkeeping header, **not transmitted over RF** |
 | GNU Radio → Python RX | `127.0.0.1:5002` | `SPK1` + network-order `uint32` detection ID + 12,016 little-endian `float32` demodulator metrics (48,072 bytes total) |
 | GNU Radio → Python RX | `127.0.0.1:5003` | Fragmented `IQF1` messages with the same detection ID and post-Costas complex64 symbol data |
@@ -179,10 +180,12 @@ The **two RX UDP sockets** serve different streams: soft metrics/headers on 5002
 
 ## 7. Soft decisions and saved signal representations
 
-- **Uncoded (`3`):** received metric sign → EnCodec bits, frame by frame; no FEC.
-- **Golay + SBSD (`golay`):** the same blind Gaussian-EM LLR estimate and clip as the learned decoder, fitted on the segment's 3,000 payload metrics (the 8 fill bits are ignored). SBSD then combines the codeword likelihoods with the Markov index prior and filters forward in time. The filter state carries over from chunk to chunk within an utterance and restarts at a new utterance or after a missing chunk, as the learned decoder's context does.
-- **LDPC (`ldpc`):** soft normalized min-sum decoding using the matching custom matrix and known-zero padding bits.
-- **Learned (`proposed`):** blind two-component, equal-variance Gaussian estimation on the received BPSK metrics; estimate per-bit LLRs and feed the soft-input neural decoder. The LLR sign convention is **positive → bit 1; negative → bit 0**. LLR magnitudes are clipped before model decoding.
+All four methods share one LLR front end. For each 40-bit frame, a symmetric two-Gaussian model, metric | bit ~ N(±μ, σ²), is fitted blindly by EM to the last 250 soft metrics of the packet up to the frame's last bit. The frame's bits get L = 2μm/σ², clipped to ±50. No later bits are used, so a frame can be decoded as soon as it has arrived.
+
+- **Uncoded (`3`):** LLR sign → EnCodec bits, frame by frame; no FEC.
+- **Golay + SBSD (`golay`):** Golay codeword likelihoods from the LLRs (the 8 fill bits are ignored). SBSD then combines the codeword likelihoods with the Markov index prior and filters forward in time. The filter state carries over from chunk to chunk within an utterance and restarts at a new utterance or after a missing chunk, as the learned decoder's context does.
+- **LDPC (`ldpc`):** normalized min-sum decoding of the LLRs, using the matching custom matrix and known-zero padding bits.
+- **Learned (`proposed`):** the LLRs feed the soft-input neural decoder. The LLR sign convention is **positive → bit 1; negative → bit 0**.
 
 The estimator uses the measured **demodulator soft values**, rather than converting a USRP gain setting into an artificial \(E_s/N_0\) or fixed noise power. The learned model also carries its own manifest-specific LLR convention: verify any re-decoding pipeline against that manifest and the OTA script.
 

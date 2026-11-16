@@ -617,6 +617,12 @@ SUPER_PACKET_BITS = (
     SUPER_PACKET_BYTES * 8
 )                                                   # 12016
 
+# The radio ends each burst before the last symbols have left its transmit
+# filters: without padding, the last 27 payload bits never reach the air.
+# These bytes follow the super-packet so the cut falls on them instead. The
+# receiver collects the first 12016 bits after the header and ignores the rest.
+TAIL_PAD = b"\xff" * 16                             # 128 BPSK symbols
+
 
 # ============================================================
 # DIRECT METADATA HEADER
@@ -1414,9 +1420,9 @@ try:
                 ),
             )
 
-            # ONE RF super-packet.
+            # ONE RF super-packet, followed by the tail padding.
             rf_sock.sendto(
-                super_packet,
+                super_packet + TAIL_PAD,
                 (
                     GRC_HOST,
                     GRC_PORT,

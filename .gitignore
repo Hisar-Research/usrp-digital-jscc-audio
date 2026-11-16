@@ -74,6 +74,7 @@ ota/ota_captures/
 ota/*_results_superpacket_soft_txgain.csv
 ota/figures/*.eps
 ota/figures/*.pdf
+ota_runs/
 # Script GNU Radio Companion generates from the flowgraph
 ota/untitled*.py
 

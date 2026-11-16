@@ -18,10 +18,6 @@
 
 </div>
 
-> [!NOTE]
-> **The OTA measurements are being repeated with more samples to produce smoother plots.**
-> The updated figures will be added to [`ota/`](ota/README.md) when they are ready.
-
 ---
 
 Neural speech codecs such as [EnCodec](https://github.com/facebookresearch/encodec) compress speech to a few kilobits per second, but a single bit error in a codebook index can corrupt the decoded audio. Classical channel codes fix this only by waiting for long blocks, which adds latency.
@@ -38,7 +34,7 @@ The method is evaluated in two ways:
 
 - **Frame-level latency.** The proposed receiver decodes each 13.3 ms frame as soon as it arrives. A rate-3/4 LDPC code at the same bit rate needs about **1016 ms**.
 - **Robust at low SNR.** At E<sub>s</sub>/N<sub>0</sub> = −5 dB on AWGN, the proposed scheme reaches an ESTOI of **0.430**, against 0.389 for a Golay code with softbit source decoding and 0.040 for LDPC. From +2 dB on AWGN the LDPC code reaches the error-free ceiling, at about 1 s of latency; [`sim/README.md`](sim/README.md#results) has the full tables.
-- **Validated over the air.** Four methods share one RF super-packet per 1-second speech chunk. The receiver saves decoded audio, PESQ/ESTOI scores, IQ symbols and LLRs for every detected packet.
+- **Validated over the air.** On two USRP B210 radios, the proposed scheme has the highest ESTOI of all methods up to a TX gain of 6 dB: **0.324** at 1 dB, against 0.212 for Golay + SBSD and below 0.07 for LDPC and uncoded. LDPC leads at 7–8 dB, and from 12 dB the three coded methods reach their common ceiling ([results](#ota-results)).
 - **Runs on a laptop.** The simulation needs only a CPU. The trained model, EnCodec codebooks, SBSD prior and 100 test clips are all in the repository.
 
 ## Audio demo
@@ -64,9 +60,32 @@ The demo page plays three LibriTTS utterances received over the air, next to the
 USRP TX gain is an **experimental setting, not a measured SNR**. OTA results are plotted against TX gain, and simulation results against modelled E<sub>s</sub>/N<sub>0</sub>.
 
 <p align="center">
-  <img src="ota/figures/estoi_vs_tx_gain_95ci_ceiling.png" alt="OTA ESTOI against USRP TX gain from 2 to 14 dB for the four methods, with 95% confidence intervals and the 89 dB ceilings" width="480">
+  <img src="ota/figures/estoi_vs_tx_gain_95ci_ceiling.png" alt="OTA ESTOI against USRP TX gain from 1 to 15 dB for the four methods, with 95% confidence intervals and the 89 dB ceilings" width="480">
 </p>
-<p align="center"><em>OTA ESTOI against TX gain, 50 utterances per gain. PESQ and SI-SDR are in <a href="ota/figures/">ota/figures/</a>.</em></p>
+<p align="center"><em>OTA ESTOI against TX gain, 100 utterances per gain. PESQ and SI-SDR are in <a href="ota/figures/">ota/figures/</a>.</em></p>
+
+### OTA results
+
+Mean ESTOI / PESQ over the 100 test utterances at each TX gain (RX AGC off; RX gain 70 dB, and 20 dB at 89 dB). Bold marks the highest ESTOI at each gain. The 89 dB run is the reliable-link ceiling.
+
+| TX gain (dB) | Proposed (M1) | Golay + SBSD (M3.1) | LDPC (M3.2) | Uncoded (M2) |
+|---:|:---:|:---:|:---:|:---:|
+| 1 | **0.324 / 1.06** | 0.212 / 1.05 | 0.052 / 1.06 | 0.063 / 1.05 |
+| 2 | **0.364 / 1.07** | 0.269 / 1.06 | 0.074 / 1.07 | 0.086 / 1.05 |
+| 3 | **0.412 / 1.09** | 0.328 / 1.07 | 0.096 / 1.04 | 0.119 / 1.04 |
+| 4 | **0.540 / 1.18** | 0.497 / 1.16 | 0.197 / 1.04 | 0.223 / 1.04 |
+| 5 | **0.586 / 1.29** | 0.555 / 1.26 | 0.331 / 1.06 | 0.290 / 1.04 |
+| 6 | **0.641 / 1.32** | 0.616 / 1.28 | 0.471 / 1.29 | 0.371 / 1.05 |
+| 7 | 0.743 / 1.71 | 0.727 / 1.62 | **0.777 / 1.96** | 0.620 / 1.13 |
+| 8 | 0.766 / 1.86 | 0.754 / 1.77 | **0.781 / 1.98** | 0.729 / 1.30 |
+| 9 | 0.768 / 1.89 | 0.761 / 1.83 | **0.774 / 1.93** | **0.774 / 1.63** |
+| 10 | 0.773 / 1.94 | 0.773 / 1.92 | 0.776 / 1.96 | **0.799 / 1.96** |
+| 11 | 0.770 / 1.90 | 0.768 / 1.88 | 0.767 / 1.86 | **0.798 / 2.04** |
+| 12 | 0.781 / 1.98 | 0.780 / 1.98 | 0.781 / 1.98 | **0.815 / 2.27** |
+| 13–15 | 0.781 / 1.98 | 0.781 / 1.98 | 0.781 / 1.98 | **0.815 / 2.27** |
+| 89 (ceiling) | 0.781 / 1.98 | 0.781 / 1.98 | 0.781 / 1.98 | 0.815 / 2.27 |
+
+The proposed scheme beats Golay + SBSD on at least 98% of the utterances at 1–3 dB and 86% at 4–6 dB. Above 9 dB the uncoded link leads, because its fourth RVQ layer raises its ceiling.
 
 ## Methods compared
 
@@ -110,6 +129,7 @@ The OTA scripts load the trained model, the learned TX/RX code and the SBSD prio
 │   ├── bpsk_jscc_RX_iq_capture.grc                GNU Radio flowgraph for both radios
 │   ├── graphs.py                 PESQ / ESTOI / SI-SDR against TX gain
 │   ├── calculate_sisdr.py        SI-SDR from saved audio
+│   ├── archive_outputs.sh        Moves earlier run outputs out of ota/ before a new sweep
 │   └── figures/                  OTA results: PESQ, ESTOI and SI-SDR against TX gain
 │
 ├── benchmark_processing_latency.py  Processing-latency benchmark (earlier 3-method comparison)
@@ -226,14 +246,14 @@ You need two USRP B210s, GNU Radio and UHD (step 4 above). **[`ota/README.md`](o
    python rx_four_methods_soft_ldpc_iq_llr_capture.py --tx-gain 8
    ```
 
-   - **Terminal 2:** open `bpsk_jscc_RX_iq_capture.grc` in GNU Radio Companion, set the TX gain to match the label, and start the flowgraph.
+   - **Terminal 2:** open `bpsk_jscc_RX_iq_capture.grc` in GNU Radio Companion, set the TX gain to match the label and the RX gain (below), and start the flowgraph.
    - **Terminal 3:**
 
      ```bash
-     python tx_four_methods_with_ldpc_iq_capture.py --num-audio 50
+     python tx_four_methods_with_ldpc_iq_capture.py --num-audio 100
      ```
 
-The receiver writes decoded audio, PESQ/ESTOI tables and IQ/LLR captures under `ota/`. Repeat for each TX gain. The final measurements used TX gains of 2, 4, 6, 8, 10, 12 and 14 dB, plus a reference run at 89 dB, with 50 utterances each. The full procedure, the ports, packet format and capture file formats are in [`ota/README.md`](ota/README.md#5-running-an-ota-measurement).
+The receiver writes decoded audio, PESQ/ESTOI tables and IQ/LLR captures under `ota/`. Repeat for each TX gain. The final measurements used TX gains of 1 to 15 dB in 1-dB steps, plus a reference run at 89 dB, with 100 utterances each. The RX AGC was off, with a fixed RX gain of 70 dB, and 20 dB for the 89-dB run. The full procedure, the ports, packet format and capture file formats are in [`ota/README.md`](ota/README.md#5-running-an-ota-measurement).
 
 ### C. Plot the OTA results
 
